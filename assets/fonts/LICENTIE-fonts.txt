@@ -1,0 +1,6 @@
+De fonts in deze map vallen onder de SIL Open Font License 1.1 (https://openfontlicense.org).
+
+- Playfair Display (playfair-600-latin.woff2): Copyright The Playfair Project Authors (https://github.com/clauseggers/Playfair)
+- Inter (inter-latin.woff2): Copyright The Inter Project Authors (https://github.com/rsms/inter)
+
+Je mag ze gebruiken, bundelen en verspreiden, ook commercieel, zolang deze vermelding erbij blijft en de fonts niet los verkocht worden.
