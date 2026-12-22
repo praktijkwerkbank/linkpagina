@@ -1,6 +1,8 @@
 # Live zetten
 
-De uitvoer is een gewone map met een `index.html`, een map `img/` en een map `fonts/`. Die map moet in de webruimte van het domein komen, onder de naam uit het adres. Staat het adres op `https://jouwpraktijk.nl/links/`, dan komt de map `site/links/` in de hoofdmap van de site (vaak `public_html`) te staan als `links`.
+De uitvoer is een gewone map met een `index.html`, een map `img/` en een map `fonts/`. Die map moet in de webruimte van het domein komen, onder de naam uit het adres. Staat het adres op `https://jouwpraktijk.nl/links/`, dan komt de map `site/links/` in de hoofdmap van de site (vaak `public_html`) te staan als `links`. Heeft het adres meer mappen, zoals `https://jouwpraktijk.nl/nl/links/`, dan komt de map op de server in `nl/` te staan, dus als `nl/links`.
+
+In de uitvoermap staat ook een klein bestand `.linkpagina-uitvoer`. Daaraan herkent het bouwscript zijn eigen map. Het hoeft niet mee naar de server; staat het er toch, dan is dat niet erg.
 
 Vraag altijd toestemming voor je iets op de site van iemand zet, en kijk eerst of het adres vrij is: geeft `https://jouwpraktijk.nl/links/` nu een 404, dan is het vrij. Bestaat er al een pagina met die naam, kies dan een andere mapnaam (`/start/`, `/hallo/`) en pas `adres` aan.
 
@@ -16,10 +18,10 @@ Met de Hostinger-koppeling in Claude:
 2. Draai:
 
 ```bash
-UPLOAD_URL="..." AUTH="..." REST="..." bash scripts/zet-live-hostinger.sh pad/naar/linkpagina
+UPLOAD_URL="..." AUTH="..." REST="..." bash <skillmap>/scripts/zet-live-hostinger.sh pad/naar/linkpagina
 ```
 
-Het script leest uit `links.json` waar de gebouwde pagina staat en hoe de map op de server heet, uploadt alleen die map en meldt per bestand `201 204` als het gelukt is. De rest van de site blijft zoals hij is.
+`<skillmap>` is de map waar SKILL.md staat. Het script leest uit `links.json` waar de gebouwde pagina staat en in welke map op de server hij hoort, uploadt alleen de bestanden die `bouw.py` maakte en meldt per bestand `201 204` als het gelukt is. De rest van de site blijft zoals hij is. Heeft het adres geen map, dan stopt het script, want dan zou het de homepage overschrijven.
 
 Zonder de koppeling: hPanel, Bestandsbeheer, `public_html`, en sleep de map `links` erin.
 
@@ -31,7 +33,15 @@ Bij een sitebouwer zonder eigen webruimte (Wix, Squarespace, Webflow, Jimdo) kan
 
 ## Op een subdomein of zonder eigen webruimte
 
-Een adres als `links.jouwpraktijk.nl` kan ook. Zet dan in `adres` alleen het subdomein, zonder map erachter (`https://links.jouwpraktijk.nl/`). De uitvoer heet dan nog steeds `site/links/`; de inhoud van die map gaat naar de hoofdmap van het subdomein. Gratis plekken voor een statische map zijn Cloudflare Pages, Netlify en GitHub Pages: map uploaden, subdomein koppelen.
+Een adres als `links.jouwpraktijk.nl` kan ook. Zet dan in `adres` alleen het subdomein, zonder map erachter (`https://links.jouwpraktijk.nl/`). De uitvoer heet dan nog steeds `site/links/`; de inhoud van die map gaat naar de hoofdmap van het subdomein. Gebruik dit alleen voor een subdomein dat leeg is en alleen voor de linkpagina bedoeld is: wat er in de hoofdmap staat, wordt vervangen.
+
+Bij Hostinger: open eerst het subdomein in de browser en kijk of er nog niets staat. Vraag het upload-adres op voor het subdomein zelf en niet voor het hoofddomein, want anders komt de pagina op de hoofdsite terecht. Lukt dat niet, gebruik dan Bestandsbeheer. Vraag de gebruiker om een ja en zet dan `--subdomein` achter de projectmap:
+
+```bash
+UPLOAD_URL="..." AUTH="..." REST="..." bash <skillmap>/scripts/zet-live-hostinger.sh pad/naar/linkpagina --subdomein
+```
+
+Gratis plekken voor een statische map zijn Cloudflare Pages, Netlify en GitHub Pages: map uploaden, subdomein koppelen.
 
 ## Controleren na het live zetten
 

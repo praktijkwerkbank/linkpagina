@@ -4,26 +4,37 @@
 Gebruik:
   python3 bouw.py --nieuw pad/naar/map     maakt een nieuwe projectmap met een voorbeeld-links.json
   python3 bouw.py pad/naar/map/links.json  bouwt de pagina
+  python3 bouw.py --waarheen pad/naar/map  toont host, map op de server en uitvoermap (voor het uploadscript)
 
 Uitvoer: site/<mapnaam uit het adres>/ naast links.json, met index.html, img/ en fonts/.
 Bij elke bouw wordt ook de deelkaart gemaakt (img/deel.jpg, 1200x630): het plaatje dat
 WhatsApp, iMessage, LinkedIn en Facebook tonen als iemand de link deelt.
+Het script vervangt alleen een uitvoermap die het zelf maakte, en pas als de nieuwe pagina af is.
 
 Alles staat in links.json: naam, bio, headerfoto, links met plaatje, socials en kleuren.
-Nodig: Python 3 met Pillow (pip install pillow).
+Nodig: Python 3.9 of nieuwer met Pillow 10.1 of nieuwer, in een venv in de projectmap (zie SKILL.md).
 
-Jens Kemna, Praktijkwerkbank (https://praktijkwerkbank.nl). Licentie CC BY 4.0.
+Jens Kemna, Praktijkwerkbank (https://praktijkwerkbank.nl). Licentie van dit script: MIT (zie LICENSE-MIT).
 """
 import hashlib
 import html
+import io
 import json
+import math
+import os
 import re
+import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+    PILLOW = tuple(int(d) for d in re.findall(r"\d+", Image.__version__)[:2]) >= (10, 1)
+except ImportError:
+    PILLOW = False
 
 # Lijn-iconen (24x24, stroke). Nieuwe soort toevoegen = een regel erbij.
 ICONEN = {
@@ -41,7 +52,9 @@ ICONEN = {
     "podcast": '<path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/>',
     "agenda": '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
 }
-SKILL_FONTS = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+SKILL_MAP = Path(__file__).resolve().parent.parent
+SKILL_FONTS = SKILL_MAP / "assets" / "fonts"
+KOPFONT = "playfair-600-latin.woff2"
 # Wat een bezoeker leest of hoort, per taal van de pagina ("taal" in links.json).
 TEKSTEN = {
     "nl": {"deel": "Deel deze pagina", "gekopieerd": "Link gekopieerd"},
@@ -68,15 +81,81 @@ def slug(tekst):
     return s[:40] or "beeld"
 
 
-def open_beeld(pad):
-    im = Image.open(pad)
-    if im.mode in ("P", "LA"):
-        im = im.convert("RGBA")
-    if im.mode == "RGBA":
-        wit = Image.new("RGB", im.size, (255, 255, 255))
-        wit.paste(im, mask=im.split()[3])
-        im = wit
-    return im.convert("RGB")
+def pad_uit(tekst, waar):
+    """Een pad dat met ~ begint wijst naar de thuismap. Zonder dit zou er een map ontstaan die echt ~ heet,
+    en zo'n map wissen in de terminal is gevaarlijk."""
+    try:
+        return Path(tekst).expanduser()
+    except RuntimeError:
+        sys.exit(f"Het pad bij {waar} klopt niet: {tekst}. Schrijf het hele pad, zonder ~ ervoor.")
+
+
+def open_beeld(pad, doorzichtig=False):
+    """Leest een foto. Doorzichtige delen worden wit, tenzij doorzichtig=True (dan komt er RGBA of RGB uit)."""
+    try:
+        im = Image.open(pad)
+        im.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        # OSError dekt ook UnidentifiedImageError (onbekend formaat) en een half bestand.
+        extra = (" Dit is een HEIC-foto van een iPhone. Zet hem eerst om naar jpg; op een Mac kan dat met: "
+                 f"sips -s format jpeg {shlex.quote(str(pad))} --out {shlex.quote(str(Path(pad).with_suffix('.jpg')))}"
+                 if Path(pad).suffix.lower() in (".heic", ".heif") else " Gebruik een jpg, png of webp.")
+        sys.exit(f"Ik kan deze foto niet lezen: {pad}.{extra}")
+    soort = im.format
+    try:
+        im = ImageOps.exif_transpose(im)  # telefoons bewaren de draaiing los van het beeld
+        if im.mode.startswith("I;16") or (im.mode == "I" and soort == "PNG"):
+            # Een grijze foto met 16 bits per kleur: zonder omrekenen wordt die helemaal wit.
+            im = im.convert("I").point(lambda v: v * (1 / 256)).convert("L")
+        elif im.mode in ("I", "F"):
+            raise ValueError("onbekend bereik")
+        if doorzichtig and (im.mode in ("LA", "PA", "RGBA") or "transparency" in im.info):
+            return im.convert("RGBA")
+        if im.mode in ("P", "LA"):
+            im = im.convert("RGBA")
+        if im.mode == "RGBA":
+            wit = Image.new("RGB", im.size, (255, 255, 255))
+            wit.paste(im, mask=im.split()[3])
+            im = wit
+        return im.convert("RGB")
+    except (OSError, SyntaxError, ValueError):
+        sys.exit(f"Deze foto heeft een kleurformaat dat ik niet kan omzetten: {pad}. Bewaar hem opnieuw als jpg.")
+
+
+def bewaar_logo(bron, doel):
+    """Slaat het logo opnieuw op, met alleen het beeld. In een foto van een telefoon staan ook het toestel en de
+    locatie, en die horen niet op een openbare site. Een svg heeft geen beeldpunten en gaat ongewijzigd mee."""
+    soort = {".png": "PNG", ".webp": "WEBP", ".gif": "GIF", ".jpg": "JPEG", ".jpeg": "JPEG"}.get(doel.suffix)
+    if soort is None:
+        if b"<svg" not in bron.read_bytes().replace(b"\0", b""):
+            sys.exit(f"Het logo {bron} is geen svg, ook al heet het zo. Bewaar het opnieuw als svg of png.")
+        shutil.copyfile(bron, doel)
+        return
+    im = open_beeld(bron, doorzichtig=soort != "JPEG")
+    with Image.open(bron) as ruw:
+        if getattr(ruw, "n_frames", 1) > 1 and ruw.format != "MPO":  # MPO: een gewone foto van sommige telefoons
+            print("LET OP: het logo beweegt. Op de pagina komt alleen het eerste beeld.")
+    kleuren = im.info.get("icc_profile")
+    schoon = Image.new(im.mode, im.size)  # een leeg vel: zo gaat er niets uit het oude bestand mee
+    schoon.paste(im)
+    if kleuren:
+        schoon = naar_srgb(schoon, kleuren)
+    schoon.save(doel, soort, **{"PNG": {"optimize": True}, "GIF": {}, "JPEG": {"quality": 92, "optimize": True},
+                                "WEBP": {"quality": 92}}[soort])
+
+
+def naar_srgb(im, profiel):
+    """Zet de kleuren om naar die van het web. Zonder dit verkleurt bijvoorbeeld een schermafdruk van een Mac."""
+    try:
+        from PIL import ImageCms
+        van = ImageCms.ImageCmsProfile(io.BytesIO(profiel))
+        nieuw_ = ImageCms.profileToProfile(im.convert("RGB"), van, ImageCms.createProfile("sRGB"), outputMode="RGB")
+        if im.mode == "RGBA":
+            nieuw_.putalpha(im.getchannel("A"))
+        nieuw_.info.clear()
+        return nieuw_
+    except Exception:  # een profiel dat niet bij dit beeld past: dan de kleuren laten zoals ze zijn
+        return im
 
 
 def vierkant(im, focus=(0.5, 0.5)):
@@ -129,10 +208,9 @@ def contrast(a, b):
 
 
 def focus_punt(tekst):
-    delen = re.findall(r"[\d.]+", tekst or "")
-    if len(delen) == 2:
-        return (min(float(delen[0]), 100) / 100, min(float(delen[1]), 100) / 100)
-    return (0.5, 0.5)
+    """Maakt van "50% 30%" de getallen (0.5, 0.3). De vorm is in controleer() al nagekeken."""
+    x, y = (float(d) / 100 for d in (tekst or "50% 50%").replace("%", "").split())
+    return (x, y)
 
 
 def rgb(hexkleur):
@@ -154,6 +232,39 @@ def laad_font(pad, grootte, gewicht=None):
         return ImageFont.load_default(grootte)
 
 
+def font_compleet(d):
+    """Een half gedownload font tekent soms nog wel, maar een browser weigert het. Voorin staat hoe lang het hoort te zijn."""
+    def getal(plek, n=4):
+        return int.from_bytes(d[plek:plek + n], "big")
+    if d[:4] in (b"wOFF", b"wOF2"):
+        return getal(8) <= len(d)
+    if d[:4] == b"ttcf":
+        return False  # een verzameling van fonts in een bestand: dat kan een browser niet aan
+    return all(getal(p + 8) + getal(p + 12) <= len(d) for p in range(12, 12 + 16 * getal(4, 2), 16))
+
+
+def leesbaar_font(pad):
+    """Kijkt of het bestand heel is en tekent een paar letters."""
+    try:
+        # Via de inhoud en niet via de naam: Pillow zoekt anders stil een font met dezelfde naam op de computer.
+        d = pad.read_bytes()
+        ImageFont.truetype(io.BytesIO(d), 40).getmask("Aa Ee Gg Rr 019 ./-")
+        return font_compleet(d)
+    except Exception:
+        return False
+
+
+def controleer_font(pad):
+    if leesbaar_font(pad):
+        return
+    if pad.suffix.lower() == ".woff2" and not leesbaar_font(SKILL_FONTS / KOPFONT):
+        print(f"LET OP: Pillow op deze computer kan geen woff2 lezen, dus {pad.name} kon ik niet nakijken. De deelkaart "
+              "krijgt een ander lettertype. Met een ttf- of otf-bestand in fonts/ gaat het wel goed.")
+        return
+    sys.exit(f"Ik kan het fontbestand {pad} niet lezen. Het is kapot of het is geen lettertype. Download het opnieuw, "
+             "of haal het veld uit 'thema' om het standaardfont te gebruiken.")
+
+
 def breek(teken, tekst, font, breedte):
     regels, regel = [], ""
     for woord in tekst.split():
@@ -166,6 +277,15 @@ def breek(teken, tekst, font, breedte):
     if regel:
         regels.append(regel)
     return regels
+
+
+def pas_in(teken, tekst, font, breedte):
+    """Kort tekst in met drie puntjes als hij echt niet past."""
+    if teken.textlength(tekst, font=font) <= breedte:
+        return tekst
+    while tekst and teken.textlength(tekst + "\u2026", font=font) > breedte:
+        tekst = tekst[:-1]
+    return tekst.rstrip() + "\u2026"
 
 
 def maak_deelkaart(c, t, kop_v, basis, doel):
@@ -213,6 +333,20 @@ def maak_deelkaart(c, t, kop_v, basis, doel):
     while d.textlength(naam, font=fk) > ruimte and gk > 40 * S:
         gk -= 4 * S
         fk = laad_font(kopfont, gk)
+    namen = [naam]
+    if d.textlength(naam, font=fk) > ruimte:
+        # Een lange naam gaat over twee regels, zo groot als past.
+        gk = 64 * S
+        while True:
+            fk = laad_font(kopfont, gk)
+            namen = breek(d, naam, fk, ruimte)
+            if (len(namen) <= 2 and all(d.textlength(n, font=fk) <= ruimte for n in namen)) or gk <= 32 * S:
+                break
+            gk -= 4 * S
+    heel = [" ".join(namen), " ".join(regel.split()), adres]
+    if len(namen) > 2:
+        namen = [namen[0], " ".join(namen[1:])]
+    namen = [pas_in(d, n, fk, ruimte) for n in namen]
     gt = 33 * S
     while True:
         ft = laad_font(tekst500, gt, as500)
@@ -220,14 +354,28 @@ def maak_deelkaart(c, t, kop_v, basis, doel):
         if len(regels) <= 4 or gt <= 24 * S:
             break
         gt -= 2 * S
-    regels = regels[:5]
-    fa = laad_font(tekst600, 27 * S, as600)
+    if len(regels) > 5:
+        regels = regels[:4] + [" ".join(regels[4:])]
+    regels = [pas_in(d, r, ft, ruimte) for r in regels]
+    ga = 27 * S
+    fa = laad_font(tekst600, ga, as600)
+    while d.textlength(adres, font=fa) + 56 * S > ruimte and ga > 18 * S:
+        ga -= S
+        fa = laad_font(tekst600, ga, as600)
+    adres = pas_in(d, adres, fa, ruimte - 56 * S)
+    for wat, hele, getoond in zip(("de naam", "de tekst", "het adres"), heel,
+                                  (" ".join(namen), " ".join(regels), adres)):
+        if hele != getoond:
+            print(f"LET OP: {wat} past niet helemaal op de deelkaart en is ingekort."
+                  + ("" if wat == "het adres" else " Zet een kortere tekst in 'deelkaart' ('kop' of 'regel')."))
     pil_h = 62 * S
     pil_b = int(d.textlength(adres, font=fa)) + 56 * S
-    hoogte = int(gk * 1.15) + 22 * S + len(regels) * int(gt * 1.42) + 44 * S + pil_h
+    hoogte = len(namen) * int(gk * 1.15) + 22 * S + len(regels) * int(gt * 1.42) + 44 * S + pil_h
     y = (H - hoogte) // 2
-    d.text((links, y), naam, font=fk, fill=inkt)
-    y += int(gk * 1.15) + 22 * S
+    for n in namen:
+        d.text((links, y), n, font=fk, fill=inkt)
+        y += int(gk * 1.15)
+    y += 22 * S
     for r in regels:
         d.text((links, y), r, font=ft, fill=inkt)
         y += int(gt * 1.42)
@@ -248,19 +396,334 @@ def maak_deelkaart(c, t, kop_v, basis, doel):
     kaart.save(doel, "JPEG", quality=86, optimize=True, progressive=True)
 
 
-def bouw(config_pad):
-    basis = config_pad.parent
-    c = json.loads(config_pad.read_text(encoding="utf-8"))
-    t = c.get("thema", {})
+MERK = ".linkpagina-uitvoer"  # lijst van wat dit script zelf in de uitvoermap zette
+MERK_KOP = "# Gemaakt door bouw.py. Laat dit bestand staan: zo weet het script welke map van hem is."
+STANDAARD_KLEUR = {"achtergrond": "#F5F1E9", "tekst": "#2A4A2E", "accent": "#BF8C2E"}
+PILLOW_UITLEG = """Pillow ontbreekt of is te oud (nodig: 10.1 of nieuwer). Dat is het pakket waarmee het script foto's bewerkt.
+Zet het in een eigen omgeving in de projectmap (niet in de skillmap):
+  python3 -m venv <projectmap>/.venv
+  <projectmap>/.venv/bin/python -m pip install "pillow>=10.1"
+en start het script daarna met <projectmap>/.venv/bin/python (op Windows: .venv\\Scripts\\python)."""
+
+
+def lees_config(pad):
+    if not pad.is_file():
+        sys.exit(f"Ik vind geen links.json op {pad}. Geef de projectmap mee, of maak er een met --nieuw.")
+    try:
+        c = json.loads(pad.read_text(encoding="utf-8-sig"))
+    except OSError as fout:
+        sys.exit(f"Ik kan {pad} niet lezen ({fout.strerror or type(fout).__name__}).")
+    except UnicodeDecodeError:
+        sys.exit("links.json is niet als UTF-8 opgeslagen. Sla het bestand opnieuw op als UTF-8.")
+    except json.JSONDecodeError as fout:
+        sys.exit(f"links.json klopt niet op regel {fout.lineno}: vaak een komma of aanhalingsteken te veel of te weinig.")
+    if not isinstance(c, dict):
+        sys.exit("links.json moet met { beginnen en met } eindigen.")
+    return c
+
+
+def adres_delen(c):
+    """Geeft (host, lijst met mappen) uit het adres. Stopt bij een adres dat niet kan kloppen."""
+    adres = c.get("adres")
+    if not isinstance(adres, str) or not adres.strip():
+        sys.exit("links.json mist het veld 'adres'.")
+    adres = adres.strip()
+    try:
+        u = urlparse(adres)
+        host, _ = u.hostname, u.port
+    except ValueError:
+        host = None
+    if not host or u.scheme not in ("https", "http") or "." not in host or u.username is not None:
+        sys.exit(f"Het adres '{adres}' klopt niet. Schrijf het hele adres, met https:// ervoor, "
+                 "bijvoorbeeld https://jouwpraktijk.nl/links/")
+    if u.query or u.fragment or u.params:
+        sys.exit(f"Het adres '{adres}' mag geen ? of # of ; bevatten. Bijvoorbeeld: https://jouwpraktijk.nl/links/")
+    delen = [d for d in u.path.split("/") if d]
+    for d in delen:
+        if d == "~":
+            sys.exit("Een map die alleen ~ heet kan niet in het adres. Bijvoorbeeld: https://jouwpraktijk.nl/links/")
+        if not re.fullmatch(r"[A-Za-z0-9_~-][A-Za-z0-9._~-]*", d):
+            sys.exit(f"De map '{d}' in het adres kan niet. Gebruik letters, cijfers en streepjes, zonder spaties of '..'.")
+    if delen and re.search(r"\.(html?|php)$", delen[-1], re.I):
+        sys.exit(f"Het adres moet op een map eindigen, niet op een bestand ('{delen[-1]}'). Bijvoorbeeld: https://jouwpraktijk.nl/links/")
+    return host.lower(), delen
+
+
+def is_hoofddomein(host):
+    """jouwpraktijk.nl en www.jouwpraktijk.nl zijn een hoofddomein, links.jouwpraktijk.nl niet."""
+    delen = host.split(".")
+    if delen[0] == "www":
+        return True
+    dubbel = len(delen[-1]) == 2 and len(delen) > 2 and delen[-2] in {
+        "co", "com", "org", "net", "gov", "gob", "edu", "ac", "nom", "me", "ltd"}
+    return len(delen) <= (3 if dubbel else 2)
+
+
+def uitvoermap(basis, c):
+    if c.get("uitvoer"):
+        if not isinstance(c["uitvoer"], str) or leeg(c["uitvoer"]) or "\0" in c["uitvoer"]:
+            sys.exit("Het veld 'uitvoer' moet een pad als tekst zijn, bijvoorbeeld \"../site/links\".")
+        return (basis / pad_uit(c["uitvoer"].strip(), "'uitvoer'")).resolve()
+    delen = adres_delen(c)[1]
+    return (basis / "site" / (delen[-1] if delen else "links")).resolve()
+
+
+def bestanden_in(map_):
+    return {f.relative_to(map_).as_posix() for f in map_.rglob("*")
+            if (f.is_file() or f.is_symlink()) and f.name != ".DS_Store"}
+
+
+def controleer_uitvoer(basis, uit):
+    """Vervangt alleen een map die dit script zelf maakte. Bij twijfel stoppen en niets wissen."""
+    thuis = Path(os.path.expanduser("~")).resolve()
+    for map_ in (basis, *basis.parents, thuis, *thuis.parents):
+        if uit == map_ or (uit.exists() and map_.exists() and uit.samefile(map_)):
+            sys.exit(f"STOP, er is niets gewijzigd. De uitvoermap {uit} is je projectmap, je thuismap of een map daarboven. "
+                     "Kies in 'uitvoer' een eigen map voor de linkpagina, bijvoorbeeld \"../site/links\".")
+    if SKILL_MAP == uit or uit in SKILL_MAP.parents:
+        sys.exit(f"STOP, er is niets gewijzigd. De uitvoermap {uit} is de skillmap of bevat hem. Kies een map in je eigen project.")
+    if not uit.exists():
+        return
+    if not uit.is_dir():
+        sys.exit(f"STOP, er is niets gewijzigd. {uit} is een bestand en geen map.")
+    er_staat = bestanden_in(uit)
+    mappen = {m.relative_to(uit).as_posix() for m in uit.rglob("*") if m.is_dir() and not m.is_symlink()}
+    if not er_staat and not mappen:
+        return
+    if (uit / MERK).is_file():
+        regels = (uit / MERK).read_text(encoding="utf-8", errors="replace").splitlines()
+        eigen = {r for r in regels if r and not r.startswith("#")} | {MERK}
+        vreemd = er_staat - eigen
+    else:
+        # Een pagina van versie 1.3.0 of ouder heeft nog geen merkbestand. Die herkennen we aan de inhoud.
+        try:
+            pagina = (uit / "index.html").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pagina = ""
+        oud = '<main class="kaart">' in pagina and "img/deel.jpg?v=" in pagina
+        vorm = re.compile(r"index\.html|img/(header\.webp|deel\.jpg|achtergrond\.webp|logo\.[a-z0-9]+|\d+-[a-z0-9-]+\.webp)"
+                          r"|fonts/[^/]+\.(woff2?|ttf|otf)", re.I)
+        vreemd = {f for f in er_staat if not oud or not vorm.fullmatch(f)}
+    vreemd |= {m for m in mappen if m not in ("img", "fonts")}
+    if vreemd:
+        namen = ", ".join(sorted(vreemd)[:5]) + (" en meer" if len(vreemd) > 5 else "")
+        sys.exit(f"STOP, er is niets gewijzigd. In {uit} staan bestanden die niet van de linkpagina zijn: {namen}.\n"
+                 "Kies in 'uitvoer' een andere, lege map, of haal die bestanden daar eerst zelf weg.")
+
+
+def kleur(waarde, veld):
+    k = waarde.strip().lstrip("#") if isinstance(waarde, str) else ""
+    if re.fullmatch(r"[0-9a-fA-F]{3}", k):
+        k = "".join(t * 2 for t in k)
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", k):
+        sys.exit(f"De kleur in '{veld}' klopt niet: {waarde!r}. Schrijf een kleurcode als #2A4A2E of #222.")
+    return "#" + k
+
+
+def controleer_link(url, waar):
+    if not isinstance(url, str) or not url.strip():
+        sys.exit(f"{waar} heeft geen 'url'.")
+    url = url.strip()
+    soort = re.match(r"([A-Za-z][A-Za-z0-9+-]*):", url)
+    if soort and soort.group(1).lower() in ("javascript", "data", "vbscript", "file"):
+        sys.exit(f"{waar}: een adres dat met {soort.group(1)}: begint kan niet.")
+    if not soort and not url.startswith(("/", "#")):
+        sys.exit(f"{waar}: het adres '{url}' mist https:// ervoor.")
+    return url
+
+
+GETAL = r"(?:\d{1,4}(?:\.\d{1,4})?|\.\d{1,4})"
+MAAT = GETAL + r"(?:px|em|rem|%)"
+STIJL = {  # wat er in het stijlblok van de pagina mag komen; al het andere zou de opmaak kunnen breken
+    "knop_hoek": (rf"0|{MAAT}(?: (?:0|{MAAT})){{0,3}}", "een maat zijn, bijvoorbeeld 16px of 999px"),
+    "kop_spatie": (rf"normal|0|-?{MAAT}", "een maat zijn, bijvoorbeeld -.005em of 1px"),
+    "kop_gewicht": (r"[1-9]\d{0,2}|1000", "een getal van 1 tot 1000 zijn, bijvoorbeeld 600"),
+    "knop_gewicht": (r"[1-9]\d{0,2}|1000", "een getal van 1 tot 1000 zijn, bijvoorbeeld 500"),
+    "kop_font": (r"[^\W_][\w .,&'+-]*", "de naam van een lettertype zijn, bijvoorbeeld Playfair Display"),
+    "tekst_font": (r"[^\W_][\w .,&'+-]*", "de naam van een lettertype zijn, bijvoorbeeld Inter"),
+}
+
+
+def leeg(waarde):
+    return waarde is None or (isinstance(waarde, str) and not waarde.strip())
+
+
+def ja_nee(blok, veld, waar):
+    """true of false. Het woord "false" tussen aanhalingstekens zou anders als ja tellen."""
+    if leeg(blok.get(veld)):
+        blok.pop(veld, None)
+    elif not isinstance(blok[veld], bool):
+        sys.exit(f"{waar} moet true of false zijn, zonder aanhalingstekens.")
+
+
+def controleer(basis, c):
+    """Kijkt alles na voordat er iets gemaakt wordt, en maakt kleine vormverschillen gelijk."""
     for veld in ("adres", "naam", "headerfoto", "links"):
-        if not c.get(veld):
+        if not c.get(veld) or leeg(c[veld]):
             sys.exit(f"links.json mist het veld '{veld}'.")
-    if not (basis / c["headerfoto"]).exists():
-        sys.exit(f"Headerfoto niet gevonden: {basis / c['headerfoto']}")
-    mapnaam = urlparse(c["adres"]).path.strip("/").split("/")[-1] or "links"
-    uit = (basis / c["uitvoer"]).resolve() if c.get("uitvoer") else basis / "site" / mapnaam
-    if uit.exists():
-        shutil.rmtree(uit)
+    adres_delen(c)
+    c["adres"] = c["adres"].strip()
+    for veld in ("naam", "headerfoto", "headerfoto_alt", "headerfoto_focus", "paginatitel", "omschrijving",
+                 "taal", "favicon", "logo", "voetregel", "socials_plek"):
+        if leeg(c.get(veld)):  # leeg telt als niet ingevuld
+            c.pop(veld, None)
+        elif not isinstance(c[veld], str):
+            sys.exit(f"Het veld '{veld}' moet tekst zijn, tussen aanhalingstekens.")
+    if "taal" in c:
+        # en-US of EN wordt en. Een andere taal weigeren we: dan zou de deelknop Nederlands zijn.
+        taal = re.split(r"[-_]", c["taal"].strip().lower())[0]
+        if taal not in TEKSTEN:
+            sys.exit(f"De taal {c['taal']!r} kent het script niet. Kies uit: {', '.join(TEKSTEN)}.")
+        c["taal"] = taal
+    if "headerfoto_focus" in c:
+        m = re.fullmatch(r"(\d{1,3}(?:\.\d{1,4})?)%?\s+(\d{1,3}(?:\.\d{1,4})?)%?", c["headerfoto_focus"].strip(), re.A)
+        if not m or max(float(m[1]), float(m[2])) > 100:
+            sys.exit(f"Het veld 'headerfoto_focus' klopt niet: {c['headerfoto_focus']!r}. "
+                     "Schrijf twee percentages van 0 tot 100, bijvoorbeeld \"50% 30%\".")
+        c["headerfoto_focus"] = f"{m[1]}% {m[2]}%"
+    if c.get("socials_plek", "onder") not in ("onder", "boven"):
+        sys.exit("Het veld 'socials_plek' moet \"onder\" of \"boven\" zijn.")
+    for veld in ("vindbaar_in_google", "deelknop"):
+        ja_nee(c, veld, f"Het veld '{veld}'")
+    bio = c.get("bio") or []
+    if isinstance(bio, str):
+        bio = [bio]
+    if not isinstance(bio, list) or not all(isinstance(r, str) for r in bio):
+        sys.exit("Het veld 'bio' moet een zin zijn, of een lijst met zinnen: [\"regel 1\", \"regel 2\"].")
+    c["bio"] = bio
+    for veld in ("thema", "deelkaart"):
+        if not isinstance(c.get(veld) or {}, dict):
+            sys.exit(f"Het veld '{veld}' moet een blok met {{ }} zijn.")
+        c[veld] = {k: v for k, v in (c.get(veld) or {}).items() if not leeg(v)}
+    for veld in ("kop", "regel"):
+        if not isinstance(c["deelkaart"].get(veld, ""), str):
+            sys.exit(f"Het veld 'deelkaart.{veld}' moet tekst zijn.")
+    t = c["thema"]
+    for veld, standaard in STANDAARD_KLEUR.items():
+        t[veld] = kleur(t.get(veld) or standaard, f"thema.{veld}")
+    veld = t.get("kleurveld") or []
+    if not isinstance(veld, list):
+        sys.exit("Het veld 'thema.kleurveld' moet een lijst met kleuren zijn.")
+    t["kleurveld"] = [kleur(k, "thema.kleurveld") for k in veld]
+    try:
+        over = math.nan if isinstance(t.get("naam_over_foto"), bool) else float(t.get("naam_over_foto", 27))
+    except (TypeError, ValueError, OverflowError):
+        over = math.nan
+    if not 0 <= over <= 100:  # nan valt hier ook buiten
+        sys.exit("Het veld 'thema.naam_over_foto' moet een getal van 0 tot 100 zijn, bijvoorbeeld 27.")
+    t["naam_over_foto"] = over
+    if t.get("uitgelicht", "glas") not in ("glas", "vol"):
+        sys.exit("Het veld 'thema.uitgelicht' moet \"glas\" of \"vol\" zijn.")
+    for sleutel, (vorm, uitleg) in STIJL.items():
+        if sleutel not in t:
+            continue
+        waarde = "" if isinstance(t[sleutel], bool) else str(t[sleutel]).strip()
+        if sleutel == "knop_hoek" and re.fullmatch(GETAL, waarde, re.A) and float(waarde):
+            waarde += "px"  # 16 zonder eenheid is geen geldige maat
+        if not re.fullmatch(vorm, waarde, re.A if sleutel in ("knop_hoek", "kop_spatie", "kop_gewicht", "knop_gewicht") else 0):
+            sys.exit(f"Het veld 'thema.{sleutel}' klopt niet: {t[sleutel]!r}. Het moet {uitleg}.")
+        t[sleutel] = waarde
+    try:
+        fonts = tekst_bestanden(t)
+        if isinstance(t.get("tekst_font_bestand"), dict) and not all(1 <= g <= 1000 for g in fonts):
+            raise ValueError
+        fonts = list(fonts.values())
+    except (TypeError, ValueError):
+        sys.exit("Het veld 'thema.tekst_font_bestand' klopt niet. Geef een bestandsnaam, of per gewicht een bestand: "
+                 '{"500": "naam-500.ttf", "600": "naam-600.ttf"}.')
+    if not fonts:
+        sys.exit("Het veld 'thema.tekst_font_bestand' is leeg.")
+    for naam in [*fonts, t.get("kop_font_bestand", KOPFONT)]:
+        if not isinstance(naam, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9._-]*", naam):
+            sys.exit(f"De naam van het fontbestand {naam!r} kan niet. Gebruik letters, cijfers en streepjes, zonder spaties.")
+        if Path(naam).suffix.lower() not in FORMAAT:
+            sys.exit(f"Font {naam}: gebruik woff2, woff, ttf of otf.")
+        controleer_font(font_pad(basis, naam))
+    beelden = [(c, "headerfoto", "Headerfoto")]
+    if not isinstance(c["links"], list):
+        sys.exit("Het veld 'links' moet een lijst zijn, tussen [ en ].")
+    for i, link in enumerate(c["links"], 1):
+        if not isinstance(link, dict):
+            sys.exit(f"Link {i} klopt niet: elke link is een blok met {{ }}.")
+        if not isinstance(link.get("titel"), str) or not link["titel"].strip():
+            sys.exit(f"Link {i} heeft geen 'titel'.")
+        if link.get("soort") == "kop":
+            continue
+        if leeg(link.get("ondertitel")):
+            link.pop("ondertitel", None)
+        elif not isinstance(link["ondertitel"], str):
+            sys.exit(f"De 'ondertitel' van link {i} moet tekst zijn, tussen aanhalingstekens.")
+        for veld in ("uitgelicht", "nieuw_tabblad"):
+            ja_nee(link, veld, f"'{veld}' bij link {i}")
+        link["url"] = controleer_link(link.get("url"), f"Link {i} ({link['titel']})")
+        if link.get("beeld"):
+            beelden.append((link, "beeld", f"Plaatje van link {i} ({link['titel']})"))
+    if not isinstance(c.get("socials") or [], list):
+        sys.exit("Het veld 'socials' moet een lijst zijn, tussen [ en ].")
+    c["socials"] = c.get("socials") or []
+    for i, s in enumerate(c["socials"], 1):
+        if not isinstance(s, dict) or not isinstance(s.get("soort"), str):
+            sys.exit(f"Social {i} mist het veld 'soort'. Kies uit: {', '.join(sorted(ICONEN))}")
+        if s["soort"] not in ICONEN:
+            sys.exit(f"Onbekende social '{s['soort']}'. Kies uit: {', '.join(sorted(ICONEN))}")
+        s["url"] = controleer_link(s.get("url"), f"Social {i} ({s['soort']})")
+        if leeg(s.get("label")):
+            s.pop("label", None)
+        elif not isinstance(s["label"], str):
+            sys.exit(f"Het 'label' van social {i} moet tekst zijn, tussen aanhalingstekens.")
+    if c.get("logo"):
+        if Path(c["logo"]).suffix.lower() not in (".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif"):
+            sys.exit(f"Logo {c['logo']}: gebruik svg, png, jpg, webp of gif.")
+        beelden.append((c, "logo", "Logo"))
+    for blok, veld, wat in beelden:
+        pad = blok[veld]
+        vol = basis / pad_uit(str(pad), f"'{veld}'")
+        if not isinstance(pad, str) or not vol.is_file():
+            sys.exit(f"{wat} niet gevonden: {vol}")
+        blok[veld] = str(vol)
+
+
+def bouw(config_pad):
+    """Bouwt in een tijdelijke map en zet die pas op zijn plek als alles gelukt is."""
+    if not PILLOW:
+        sys.exit(PILLOW_UITLEG)
+    c = lees_config(config_pad)
+    basis = config_pad.parent
+    controleer(basis, c)
+    uit = uitvoermap(basis, c)
+    controleer_uitvoer(basis, uit)
+    if SKILL_MAP == basis or SKILL_MAP in basis.parents:
+        print("LET OP: je project staat in de skillmap. Verplaats het: bij een nieuwe versie van de skill kan het verdwijnen.")
+    werk = None
+    try:
+        uit.parent.mkdir(parents=True, exist_ok=True)
+        werk = Path(tempfile.mkdtemp(prefix=".linkpagina-bouw-", dir=uit.parent))
+        vers = werk / "nieuw"
+        aantal_socials = maak_pagina(basis, c, vers)
+        merk = [MERK_KOP, *sorted(bestanden_in(vers))]
+        (vers / MERK).write_bytes(("\n".join(merk) + "\n").encode("utf-8"))
+        oud = werk / "oud"
+        if uit.exists():
+            uit.rename(oud)
+        try:
+            vers.rename(uit)
+        except OSError:
+            if oud.exists():
+                oud.rename(uit)
+            raise
+    except OSError as fout:
+        sys.exit(f"Het wegschrijven lukte niet ({fout.strerror or type(fout).__name__}). Stond er al een pagina, dan staat die er nog. "
+                 f"Kijk of je in de map {uit.parent} mag schrijven. Staat er een bestand uit de uitvoermap open, sluit dat dan en probeer het opnieuw.")
+    finally:
+        if werk:
+            shutil.rmtree(werk, ignore_errors=True)
+    grootte = sum(f.stat().st_size for f in uit.rglob("*") if f.is_file())
+    print(f"Klaar: {uit}  ({len(c['links'])} links, {aantal_socials} socials, {grootte // 1024} kB totaal)")
+    print(f"Deelkaart voor WhatsApp: {uit / 'img' / 'deel.jpg'}")
+
+
+def maak_pagina(basis, c, uit):
+    t = c["thema"]
     (uit / "img").mkdir(parents=True)
     (uit / "fonts").mkdir()
 
@@ -312,8 +775,6 @@ def bouw(config_pad):
     # Socials
     soc = []
     for s in c.get("socials", []):
-        if s["soort"] not in ICONEN:
-            sys.exit(f"Onbekende social '{s['soort']}'. Kies uit: {', '.join(sorted(ICONEN))}")
         label = s.get("label") or s["soort"].capitalize()
         soc.append(f'<li><a href="{e(s["url"])}" target="_blank" rel="noopener me" aria-label="{e(label)}" '
                    f'title="{e(label)}">{icoon(ICONEN[s["soort"]])}</a></li>')
@@ -326,10 +787,11 @@ def bouw(config_pad):
     faces, preloads = [], []
 
     def face(familie, gewicht, naam):
-        shutil.copy(font_pad(basis, naam), uit / "fonts" / naam)
-        soort = FORMAAT.get(Path(naam).suffix.lower())
-        if not soort:
-            sys.exit(f"Font {naam}: gebruik woff2, woff, ttf of otf.")
+        bron = font_pad(basis, naam)
+        shutil.copy(bron, uit / "fonts" / naam)
+        if bron.parent == SKILL_FONTS:  # de licentie van deze fonts hoort er altijd bij
+            shutil.copy(SKILL_FONTS / "OFL.txt", uit / "fonts" / "OFL.txt")
+        soort = FORMAAT[Path(naam).suffix.lower()]
         faces.append(f'@font-face{{font-family:"{familie}";font-style:normal;font-weight:{gewicht};'
                      f'font-display:swap;src:url(fonts/{naam}) format("{soort[0]}")}}')
         preloads.append(f'<link rel="preload" href="fonts/{naam}" as="font" type="{soort[1]}" crossorigin>')
@@ -357,9 +819,7 @@ def bouw(config_pad):
     logo_html = ""
     if c.get("logo"):
         bron = basis / c["logo"]
-        if not bron.exists():
-            sys.exit(f"Logo niet gevonden: {bron}")
-        shutil.copy(bron, uit / "img" / ("logo" + bron.suffix.lower()))
+        bewaar_logo(bron, uit / "img" / ("logo" + bron.suffix.lower()))
         logo_html = f'<img class="logo" src="img/logo{bron.suffix.lower()}" alt="" width="44" height="44">'
 
     deel = ""
@@ -404,7 +864,7 @@ def bouw(config_pad):
         "KOPFONT": t.get("kop_font", "Playfair Display"), "TEKSTFONT": t.get("tekst_font", "Inter"),
         "FONTFACES": "\n".join(faces), "PRELOADS": "\n".join(preloads),
         "EXTRA_CSS": veld_css + buiten_css + vol_css, "LOGO": logo_html,
-        "OVERLAP": str(float(t.get("naam_over_foto", 27))), "OVERLAP_PX": str(round(float(t.get("naam_over_foto", 27)) * 5.56)),
+        "OVERLAP": str(t["naam_over_foto"]), "OVERLAP_PX": str(round(t["naam_over_foto"] * 5.56)),
         "KOPSPATIE": t.get("kop_spatie", "-.005em"), "KNOPGEWICHT": str(t.get("knop_gewicht", 500)),
         "KOPGEWICHT": str(t.get("kop_gewicht", 600)),
         "GLAS_A": ".14" if donker else ".46", "GLAS_B": ".06" if donker else ".20",
@@ -412,16 +872,10 @@ def bouw(config_pad):
         "GLAS_UA": ".26" if donker else ".80", "GLAS_UB": ".15" if donker else ".52",
         "GLAS_HA": ".22" if donker else ".66", "GLAS_HB": ".12" if donker else ".36",
     }
-    pagina = SJABLOON
-    for sleutel, waarde in waarden.items():
-        pagina = pagina.replace("[[" + sleutel + "]]", waarde)
-    rest = re.findall(r"\[\[[A-Z_]+\]\]", pagina)
-    if rest:
-        sys.exit(f"Niet ingevuld: {rest}")
+    # In een keer invullen: staat er in je eigen tekst iets als [[LINKS]], dan blijft dat gewone tekst.
+    pagina = re.sub(r"\[\[([A-Z_]+)\]\]", lambda m: waarden[m[1]], SJABLOON)
     (uit / "index.html").write_text(pagina, encoding="utf-8")
-    grootte = sum(f.stat().st_size for f in uit.rglob("*") if f.is_file())
-    print(f"Klaar: {uit}  ({len(c['links'])} links, {len(soc)} socials, {grootte // 1024} kB totaal)")
-    print(f"Deelkaart voor WhatsApp: {uit / 'img' / 'deel.jpg'}")
+    return len(soc)
 
 
 VOORBEELD = {
@@ -450,12 +904,17 @@ VOORBEELD = {
 
 
 def nieuw(map_):
-    map_.mkdir(parents=True, exist_ok=True)
-    (map_ / "bron").mkdir(exist_ok=True)
+    if SKILL_MAP == map_ or SKILL_MAP in map_.parents:
+        sys.exit("Zet je project niet in de skillmap: bij een nieuwe versie van de skill kan het verdwijnen. Kies een eigen map.")
     doel = map_ / "links.json"
     if doel.exists():
         sys.exit(f"{doel} bestaat al, ik overschrijf niets.")
-    doel.write_text(json.dumps(VOORBEELD, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        (map_ / "bron").mkdir(parents=True, exist_ok=True)
+        doel.write_text(json.dumps(VOORBEELD, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    except OSError as fout:
+        sys.exit(f"Ik kan het project niet maken in {map_} ({fout.strerror or type(fout).__name__}). "
+                 "Kies een map waarin je mag schrijven.")
     print(f"Nieuwe linkpagina in {map_}. Zet de headerfoto en de plaatjes in bron/ en vul links.json in.")
 
 
@@ -568,10 +1027,22 @@ a:focus-visible,button:focus-visible{outline:2.5px solid var(--inkt);outline-off
 """
 
 if __name__ == "__main__":
+    for stroom in (sys.stdout, sys.stderr):
+        try:
+            stroom.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     if len(sys.argv) == 3 and sys.argv[1] == "--nieuw":
-        nieuw(Path(sys.argv[2]).resolve())
-    elif len(sys.argv) == 2:
-        pad = Path(sys.argv[1]).resolve()
+        nieuw(pad_uit(sys.argv[2], "--nieuw").resolve())
+    elif len(sys.argv) == 3 and sys.argv[1] == "--waarheen":
+        project = pad_uit(sys.argv[2], "--waarheen").resolve()
+        instellingen = lees_config(project / "links.json")
+        gastheer, mappen = adres_delen(instellingen)
+        print("hoofddomein" if is_hoofddomein(gastheer) else "subdomein")
+        print("/".join(mappen) or ".")
+        print(uitvoermap(project, instellingen))
+    elif len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
+        pad = pad_uit(sys.argv[1], "de projectmap").resolve()
         bouw(pad / "links.json" if pad.is_dir() else pad)
     else:
         sys.exit(__doc__)

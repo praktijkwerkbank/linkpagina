@@ -5,7 +5,7 @@ metadata:
   trigger: linkpagina, link in bio, linktree, linktree vervangen, linktree namaken, al mijn links op een plek, link voor instagram, bio-link, links pagina, link toevoegen aan mijn linkpagina, deelkaart, whatsapp preview, plaatje bij delen, link in bio page, replace my Linktree, share card, página de enlaces, enlace en la bio, sustituir Linktree, todos mis enlaces en un sitio
   author: Jens Kemna
   website: https://praktijkwerkbank.nl
-  version: "1.3.0 (december 2026)"
+  version: "1.3.1 (december 2026)"
 license: CC BY 4.0 for the texts, MIT for the code (see LICENSE)
 ---
 
@@ -15,7 +15,7 @@ license: CC BY 4.0 for the texts, MIT for the code (see LICENSE)
 >
 > **Hard rule: always talk to the user in their own language** (Dutch, English or Spanish). **Regla fija: habla siempre con la persona en su propio idioma** (neerlandés, inglés o español).
 
-Gemaakt door Jens Kemna, coach met een eigen praktijk (jenskemna.com) en maker van Praktijkwerkbank (praktijkwerkbank.nl), het zesweekse programma waarin mensen met een eigen praktijk Claude als sparringpartner leren gebruiken. Licentie CC BY 4.0: gebruik, deel en pas aan zoals je wilt, zolang de naam en de link blijven staan. Zie `README.md` en `LICENSE`.
+Gemaakt door Jens Kemna, coach met een eigen praktijk (jenskemna.com) en maker van Praktijkwerkbank (praktijkwerkbank.nl), het zesweekse programma waarin mensen met een eigen praktijk Claude als sparringpartner leren gebruiken. Teksten CC BY 4.0, code MIT: gebruik, deel en pas aan zoals je wilt, zolang de naam en de link blijven staan. Zie `README.md` en `LICENSE`.
 
 Dit is geen product van Linktree en gebruikt geen code, ontwerp of beeld van Linktree. Het is een eigen pagina die hetzelfde werk doet: een link voor in je bio, met daarachter al je links.
 
@@ -58,7 +58,7 @@ Vraag in een bericht, niet in losse vragen:
 
 1. Het adres waar de pagina komt (domein en mapnaam, standaard `/links/`).
 2. Naam en bio (een of twee korte zinnen, hooguit drie regels).
-3. Een headerfoto: een portret of praktijkfoto, liefst met rustige achtergrond en ruimte onder het gezicht. Elk formaat mag, het script snijdt een vierkant uit.
+3. Een headerfoto: een portret of praktijkfoto, liefst met rustige achtergrond en ruimte onder het gezicht. Liggend of staand maakt niet uit, het script snijdt een vierkant uit en zet een telefoonfoto rechtop. Bestandstype: jpg, png of webp. Is het een HEIC-foto van een iPhone, zet hem dan eerst zelf om, op een Mac met `sips -s format jpeg foto.heic --out foto.jpg`; anders vraagt de gebruiker om een jpg uit de Foto's-app.
 4. De links in de gewenste volgorde: titel, adres, en per link een plaatje als dat er is.
 5. De socials.
 6. De kleuren en fonts van de huisstijl, als die er zijn. Zonder huisstijl gebruik je de standaard.
@@ -69,17 +69,30 @@ Vijf tot zeven links is genoeg. Staat er meer op de lijst, stel dan voor wat era
 
 ### Stap 2. Maak het project
 
+`<skillmap>` is de map waar deze SKILL.md staat (in Claude Code meestal `~/.claude/skills/linkpagina`). Zet het project altijd in een eigen map van de gebruiker, nooit in de skillmap: bij een nieuwe versie van de skill zou het verdwijnen.
+
 ```bash
-python3 scripts/bouw.py --nieuw pad/naar/linkpagina
+python3 <skillmap>/scripts/bouw.py --nieuw pad/naar/linkpagina
 ```
 
 Dat maakt de map met een voorbeeld-`links.json` en een lege map `bron/`. Zet de headerfoto en de plaatjes in `bron/` en vul `links.json` in. Alle velden staan hieronder.
 
+Voor het bouwen is Pillow nodig, een pakket dat foto's bewerkt. Kijk of het er al is: `python3 -c "import PIL; print(PIL.__version__)"` (10.1 of nieuwer). Is het er niet, leg dan uit wat het is en vraag een ja. Zet het daarna in een eigen omgeving in de projectmap. Gewoon `pip install pillow` wordt op veel Macs geweigerd, en forceer dat niet:
+
+```bash
+python3 -m venv pad/naar/linkpagina/.venv
+pad/naar/linkpagina/.venv/bin/python -m pip install "pillow>=10.1"
+```
+
+Gebruik dan in stap 3 `pad/naar/linkpagina/.venv/bin/python` in plaats van `python3` (op Windows `.venv\Scripts\python`).
+
 ### Stap 3. Bouw en bekijk
 
 ```bash
-python3 scripts/bouw.py pad/naar/linkpagina
+python3 <skillmap>/scripts/bouw.py pad/naar/linkpagina
 ```
+
+Het script kijkt eerst alles na en bouwt dan in een tijdelijke map. Gaat er iets mis, dan blijft de vorige pagina staan. Het vervangt alleen een uitvoermap die het zelf maakte. Zegt het "STOP", wis dan niet zelf bestanden om verder te kunnen: laat de gebruiker zien wat er staat en kies samen een andere map in `uitvoer`.
 
 De uitvoer staat in `site/<mapnaam>/`. Bekijk altijd zelf, op telefoonbreedte (375) en op desktop:
 
@@ -90,7 +103,7 @@ De meldingen van het script zijn Nederlands; vertaal ze voor de gebruiker. Meldt
 
 ### Stap 4. Zet live
 
-Zie `referentie/live-zetten.md`: Hostinger (met het uploadscript), een andere host (bestandsbeheer of FTP), naast WordPress, of op een subdomein. Vraag altijd toestemming voor je iets op de site van iemand zet. Controleer daarna dat de live pagina gelijk is aan de lokale en dat de plaatjes en fonts laden.
+Zie `referentie/live-zetten.md`: Hostinger (met het uploadscript), een andere host (bestandsbeheer of FTP), naast WordPress, of op een subdomein. Vraag altijd toestemming voor je iets op de site van iemand zet. Een adres zonder map (`https://jouwpraktijk.nl/`) is de homepage: daar zet je de linkpagina nooit neer. Controleer daarna dat de live pagina gelijk is aan de lokale en dat de plaatjes en fonts laden.
 
 ### Stap 5. De link gebruiken
 
@@ -100,18 +113,18 @@ Laat de eigenaar zelf de link in de bio zetten (Instagram, TikTok, LinkedIn, mai
 
 | Veld | Wat |
 |---|---|
-| `adres` | Het volledige adres van de pagina. De laatste map (`links`) wordt de mapnaam van de uitvoer. |
-| `taal` | `nl`, `en`, `es`, `de` of `fr`. Bepaalt de taal van de pagina (voor zoekmachines en schermlezers), de deelknop en de melding na het kopieren. |
-| `naam`, `bio` | Naam en een lijst met korte regels. De regels lopen op de pagina door als een alinea. |
+| `adres` | Het volledige adres van de pagina. Met `https://` ervoor en een map erachter. De laatste map (`links`) wordt de mapnaam van de uitvoer op de computer; op de server gaat de pagina naar het hele pad, dus `/nl/links/` blijft `/nl/links/`. |
+| `taal` | `nl`, `en`, `es`, `de` of `fr`; een andere taal weigert het script. Bepaalt de taal van de pagina (voor zoekmachines en schermlezers), de deelknop en de melding na het kopieren. |
+| `naam`, `bio` | Naam en een lijst met korte regels (een enkele zin mag ook). De regels lopen op de pagina door als een alinea. |
 | `paginatitel`, `omschrijving` | Titel en zin die je ziet als de link gedeeld wordt. |
-| `headerfoto`, `headerfoto_alt`, `headerfoto_focus` | Pad naar de foto, beschrijving, en welk deel in beeld blijft (`50% 30%`). |
+| `headerfoto`, `headerfoto_alt`, `headerfoto_focus` | Pad naar de foto, beschrijving, en welk deel in beeld blijft: twee percentages van 0 tot 100 (`50% 30%`). |
 | `favicon` | Adres van het icoontje van de site, of leeg. |
-| `vindbaar_in_google` | Standaard `false`: de linkpagina hoort niet met de homepage te concurreren. |
+| `vindbaar_in_google` | `true` of `false`, zonder aanhalingstekens. Standaard `false`: de linkpagina hoort niet met de homepage te concurreren. |
 | `deelknop` | `true` of `false`. |
 | `socials_plek` | `onder` (onder de links) of `boven` (onder de bio). |
 | `thema` | Zie de tabel "Thema" hieronder. |
-| `logo` | Optioneel: pad naar een vierkant logo (svg of png). Komt klein linksboven op de foto. |
-| `uitvoer` | Optioneel: een andere uitvoermap, relatief aan `links.json`. Handig als de site als een geheel wordt geupload: `"../site/links"` zet de pagina in de sitemap. |
+| `logo` | Optioneel: pad naar een vierkant logo (svg, png, jpg, webp of gif). Komt klein linksboven op de foto. Het script slaat het opnieuw op, zodat verborgen gegevens zoals toestel en locatie niet meegaan. Alleen een svg gaat ongewijzigd mee. Een bewegende gif wordt een stilstaand plaatje. |
+| `uitvoer` | Optioneel: een andere uitvoermap, relatief aan `links.json`. Een volledig pad of een pad dat met `~/` begint (de thuismap) mag ook. Handig als de site als een geheel wordt geupload: `"../site/links"` zet de pagina in de map van de site. Kies altijd een eigen map voor de linkpagina, nooit de map van de hele site: staat er iets anders in, dan stopt het script. |
 | `deelkaart` | Optioneel: `kop` en `regel` als de kaart een andere tekst moet hebben dan naam en bio. |
 | `links` | Lijst. Per link `titel` en `url`, en naar wens `beeld`, `ondertitel`, `uitgelicht`, `nieuw_tabblad`. Een tussenkop is `{"soort": "kop", "titel": "..."}`. |
 | `socials` | Lijst met `soort`, `url` en `label`. Mail is `mailto:...`, telefoon `tel:...`, WhatsApp `https://wa.me/316...`. |
@@ -121,8 +134,8 @@ Laat de eigenaar zelf de link in de bio zetten (Instagram, TikTok, LinkedIn, mai
 
 | Veld | Wat |
 |---|---|
-| `achtergrond`, `tekst`, `accent` | De drie kleuren. Een donkere achtergrond werkt ook: het glas en de deelkaart worden dan vanzelf donker. |
-| `knop_hoek` | `16px`, `8px`, of `999px` voor pilvorm. |
+| `achtergrond`, `tekst`, `accent` | De drie kleuren, als code (`#2A4A2E` of kort `#222`). Een donkere achtergrond werkt ook: het glas en de deelkaart worden dan vanzelf donker. |
+| `knop_hoek` | `16px`, `8px`, of `999px` voor pilvorm. Een maat in px, em, rem of %; berekeningen zoals `calc()` kan het script niet aan. |
 | `kleurveld` | Optioneel: een lijst van hooguit vier zachte kleuren. In plaats van de vervaagde foto komt er dan een veld met kleurvlekken achter de pagina en op de deelkaart. Past bij een huisstijl met een lichte grond en pastels. |
 | `uitgelicht` | `glas` (standaard: lichtere knop met een rand in de accentkleur) of `vol` (knop gevuld in de tekstkleur, met een rondje met pijl in de accentkleur). |
 | `naam_over_foto` | Hoe ver de naam over de foto valt, in procenten van de breedte. Standaard 27 (portret: naam over de schouders). Lager, bijvoorbeeld 9, als er onderin de foto iets staat dat zichtbaar moet blijven. |
@@ -130,7 +143,7 @@ Laat de eigenaar zelf de link in de bio zetten (Instagram, TikTok, LinkedIn, mai
 | `tekst_font`, `tekst_font_bestand` | Eigen tekstfont. Een bestand (variabel font) of per gewicht: `{"500": "naam-500.ttf", "600": "naam-600.ttf"}`. |
 | `knop_gewicht` | Gewicht van de knoptitels, standaard 500. |
 
-Eigen fonts staan in een map `fonts/` naast `links.json` (woff2, woff, ttf of otf). Zonder eigen fonts gebruikt het script Playfair Display en Inter uit de skill.
+Eigen fonts staan in een map `fonts/` naast `links.json` (woff2, woff, ttf of otf, zonder spaties in de bestandsnaam). Kan het script een fontbestand niet lezen, dan stopt het en noemt het het bestand. Zonder eigen fonts gebruikt het script Playfair Display en Inter uit de skill.
 
 ## Ontwerpregels
 
@@ -148,6 +161,8 @@ Het ontwerp is af; de skill is er om het in te vullen, niet om het te herontwerp
 
 Open `links.json` in de projectmap, pas aan, bouw, bekijk, zet live. Een plaatje dat niet meer gebruikt wordt blijft op de server staan; dat stoort niet.
 
+Een pagina die met versie 1.3.0 of ouder is gebouwd, herkent het script en vervangt het gewoon. Staan er eigen bestanden tussen, dan stopt het en noemt het ze. Bouw na het bijwerken van de skill altijd een keer opnieuw voordat je uploadt.
+
 ## Wat je nodig hebt
 
-Python 3 met Pillow (`pip install pillow`). De fonts Playfair Display en Inter zitten in `assets/fonts/` (SIL Open Font License, zie `assets/fonts/LICENTIE-fonts.txt`).
+Python 3.9 of nieuwer met Pillow 10.1 of nieuwer, in een eigen omgeving in de projectmap (zie stap 2). De fonts Playfair Display en Inter zitten in `assets/fonts/` (SIL Open Font License, zie `assets/fonts/LICENTIE-fonts.txt` en `OFL.txt`). Het script zet de licentie mee in de map `fonts/` van de pagina; laat die daar staan.
